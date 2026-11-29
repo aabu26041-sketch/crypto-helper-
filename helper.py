@@ -6,6 +6,8 @@ CHAT = os.environ["TG_CHAT"]
 COINS = ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "ADA", "AVAX", "LINK", "TON", "TRX", "LTC", "DOT", "SUI", "NEAR"]
 DEP, RISK, RR, ATRX = 1000, 20, 1.5, 2.0
 MOVE, VOLX = 1.0, 3.0
+WHALE = {"BTC": 150000, "ETH": 100000}
+WHALE_DEFAULT = 30000
 HOLD = 24 * 3600 * 1000
 FEE_RT = 0.0014
 MAXNEWS = 3
@@ -59,6 +61,27 @@ def fmt(p):
         return f"{p:.4f}"
     return f"{p:.5f}"
 
+def usd(x):
+    if x >= 1e6:
+        return f"${x / 1e6:.1f}M"
+    return f"${x / 1e3:.0f}K"
+
+CT = {}
+
+def ctval(i):
+    if not CT:
+        try:
+            for x in get("public/instruments", instType="SWAP"):
+                try:
+                    CT[x["instId"]] = float(x["ctVal"])
+                except Exception:
+                    pass
+        except Exception as e:
+            print("instruments", type(e).__name__)
+        if not CT:
+            CT["_none"] = 0.0
+    return CT.get(i) or None
+
 def dist_of(i):
     k = candles(i, "1H", 30)
     tr = [max(k[j][1] - k[j][2], abs(k[j][1] - k[j + 1][3]), abs(k[j][2] - k[j + 1][3])) for j in range(15)]
@@ -76,6 +99,7 @@ def plan(p, dist):
 def buyers(c):
     try:
         d = get("rubik/stat/taker-volume", ccy=c, instType="CONTRACTS", period="5m")[:3]
+        time.sleep(0.3)
         sell = sum(float(x[1]) for x in d)
         buy = sum(float(x[2]) for x in d)
         return buy / (buy + sell) * 100 if buy + sell else None
@@ -85,6 +109,65 @@ def buyers(c):
 def funding(i):
     try:
         return float(get("public/funding-rate", instId=i)[0]["fundingRate"]) * 100
+    except Exception:
+        return None
+
+def whales(c, i):
+    try:
+        cv = ctval(i)
+        if not cv:
+            return None
+        thr = WHALE.get(c, WHALE_DEFAULT)
+        buy = sell = 0.0
+        for t in get("market/trades", instId=i, limit=500):
+            v = float(t["px"]) * float(t["sz"]) * cv
+            if v >= thr:
+                if t["side"] == "buy":
+                    buy += v
+                else:
+                    sell += v
+        return buy, sell
+    except Exception:
+        return None
+
+def ratios(c):
+    out = {}
+    try:
+        d = get("rubik/stat/contracts/long-short-account-ratio", ccy=c, period="5m")
+        out["ls"] = float(d[0][1])
+    except Exception:
+        pass
+    time.sleep(0.3)
+    try:
+        d = get("rubik/stat/contracts/open-interest-volume", ccy=c, period="5m")
+        if len(d) >= 13:
+            out["oi"] = (float(d[0][1]) / float(d[12][1]) - 1) * 100
+    except Exception:
+        pass
+    time.sleep(0.3)
+    return out
+
+def liqs(c, i):
+    try:
+        cv = ctval(i)
+        if not cv:
+            return None
+        d = get("public/liquidation-orders", instType="SWAP", uly=c + "-USDT", state="filled", limit=100)
+        since = (time.time() - 3600) * 1000
+        lg = sh = 0.0
+        for blk in d:
+            for x in blk.get("details", []):
+                if float(x["ts"]) < since:
+                    continue
+                v = float(x["sz"]) * cv * float(x["bkPx"])
+                pos = x.get("posSide")
+                if pos not in ("long", "short"):
+                    pos = "long" if x.get("side") == "sell" else "short"
+                if pos == "long":
+                    lg += v
+                else:
+                    sh += v
+        return lg, sh
     except Exception:
         return None
 
@@ -117,7 +200,7 @@ def market():
     if not rows:
         return
     rows.sort(key=lambda r: -abs(r[3]))
-    rows = rows[:6]
+    rows = rows[:5]
     down = sum(1 for m in moves if m < 0)
     up = len(moves) - down
     parts = [f"📊 Рынок: падают {down} из {len(moves)} монет, растут {up}"]
@@ -128,13 +211,31 @@ def market():
         except Exception as e:
             print("atr", c, type(e).__name__)
             continue
-        b = buyers(c)
-        f = funding(i)
         lines = [f"⚡ {c}: {ch:+.2f}% за 15 мин, цена {fmt(p)}", f"Объём x{vx:.1f} от обычного"]
+        b = buyers(c)
         if b is not None:
             lines.append(f"Покупатели {b:.0f}% / продавцы {100 - b:.0f}% (15 мин)")
+        f = funding(i)
         if f is not None:
             lines.append(f"Фандинг {f:+.3f}%")
+        w = whales(c, i)
+        if w is not None:
+            if w[0] or w[1]:
+                lines.append(f"Киты (сделки от {usd(WHALE.get(c, WHALE_DEFAULT))}): купили {usd(w[0])}, продали {usd(w[1])}")
+            else:
+                lines.append("Киты: крупных сделок в последние минуты нет")
+        rt = ratios(c)
+        if "ls" in rt:
+            share = rt["ls"] / (1 + rt["ls"]) * 100
+            txt = f"Лонги {share:.0f}% / шорты {100 - share:.0f}% (по счетам)"
+            if "oi" in rt:
+                txt += f", откр. интерес за час {rt['oi']:+.1f}%"
+            lines.append(txt)
+        elif "oi" in rt:
+            lines.append(f"Открытый интерес за час {rt['oi']:+.1f}%")
+        lq = liqs(c, i)
+        if lq is not None and (lq[0] or lq[1]):
+            lines.append(f"Ликвидации за час: лонги {usd(lq[0])}, шорты {usd(lq[1])}")
         lines.append(plan(p, dist))
         parts.append("\n".join(lines))
         paper(c, i, p, ch, dist)
